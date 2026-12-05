@@ -1,0 +1,73 @@
+services:
+  rabbitmq:
+    image: rabbitmq:3-management
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    environment:
+      RABBITMQ_DEFAULT_USER: medroute
+      RABBITMQ_DEFAULT_PASS: medroute123
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: any
+
+  postgres:
+    image: postgres:16
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: medroute
+      POSTGRES_PASSWORD: medroute123
+      POSTGRES_DB: medroute
+    volumes:
+      - dados_postgres:/var/lib/postgresql/data
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: any
+
+  sensor:
+    image: infra-sensor:latest
+    environment:
+      RABBITMQ_HOST: rabbitmq
+      INTERVALO: "1"
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: any
+
+  despachante:
+    image: infra-despachante:latest
+    environment:
+      RABBITMQ_HOST: rabbitmq
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: any
+
+  worker:
+    image: infra-worker:latest
+    hostname: "worker-{{.Task.Slot}}"
+    environment:
+      RABBITMQ_HOST: rabbitmq
+      POSTGRES_HOST: postgres
+    deploy:
+      replicas: 3
+      restart_policy:
+        condition: any
+
+  worker-lento:
+    image: infra-worker:latest
+    hostname: "worker-lento-{{.Task.Slot}}"
+    environment:
+      RABBITMQ_HOST: rabbitmq
+      POSTGRES_HOST: postgres
+      ATRASO_MS: "2000"
+    deploy:
+      replicas: 0
+      restart_policy:
+        condition: any
+
+volumes:
+  dados_postgres:

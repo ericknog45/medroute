@@ -22,7 +22,7 @@ def conectar_rabbitmq():
     while True:
         try:
             return pika.BlockingConnection(parametros)
-        except pika.exceptions.AMQPConnectionError:
+        except (pika.exceptions.AMQPConnectionError, OSError):
             print(f"RabbitMQ indisponível, tentando de novo em {espera}s...")
             time.sleep(espera)
             espera = min(espera * 2, 30)

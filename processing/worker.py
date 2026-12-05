@@ -11,9 +11,13 @@ DB_URL = f"host={DB_HOST} dbname=medroute user=medroute password=medroute123 con
 FILA_ENTRADA = "entrada"
 FILA_FALHAS = "falhas"
 FILA_ALERTAS = "alertas"
+FILA_HEARTBEATS = "heartbeats"
 MAX_TENTATIVAS = 5
 ESPERA_BASE_MS = 1000
+INTERVALO_HEARTBEAT_S = 2
+ATRASO_MS = int(os.getenv("ATRASO_MS", "0"))
 WORKER_ID = socket.gethostname()
+MINHA_FILA = f"worker.{WORKER_ID}"
 
 CRIAR_TABELA = """
     CREATE TABLE IF NOT EXISTS leituras (
@@ -38,6 +42,7 @@ INSERIR = """
 """
 
 banco = None
+processadas = 0
 
 
 def conectar_rabbitmq():
@@ -98,8 +103,17 @@ def agendar_nova_tentativa(canal, corpo, tentativa, motivo):
     publicar(canal, fila_de_espera(canal, espera_ms), corpo, {"tentativa": tentativa + 1})
 
 
+def enviar_heartbeat():
+    pendentes = canal.queue_declare(queue=MINHA_FILA, durable=True, passive=True).method.message_count
+    corpo = json.dumps({"worker": WORKER_ID, "pendentes": pendentes, "processadas": processadas})
+    canal.basic_publish(exchange="", routing_key=FILA_HEARTBEATS, body=corpo)
+    conexao.call_later(INTERVALO_HEARTBEAT_S, enviar_heartbeat)
+
+
 def ao_receber(canal, metodo, propriedades, corpo):
-    global banco
+    global banco, processadas
+    if ATRASO_MS:
+        time.sleep(ATRASO_MS / 1000)
     tentativa = (propriedades.headers or {}).get("tentativa", 0)
 
     try:
@@ -125,6 +139,7 @@ def ao_receber(canal, metodo, propriedades, corpo):
 
     if status == "RISCO":
         publicar(canal, FILA_ALERTAS, corpo)
+    processadas += 1
     extra = f" (tentativa {tentativa + 1})" if tentativa else ""
     print(f"[{status}] {leitura['veiculo']} {leitura['lote']}: {t} °C{extra}")
     canal.basic_ack(delivery_tag=metodo.delivery_tag)
@@ -132,10 +147,12 @@ def ao_receber(canal, metodo, propriedades, corpo):
 
 conexao = conectar_rabbitmq()
 canal = conexao.channel()
-for fila in (FILA_ENTRADA, FILA_FALHAS, FILA_ALERTAS):
+for fila in (FILA_ENTRADA, FILA_FALHAS, FILA_ALERTAS, MINHA_FILA):
     canal.queue_declare(queue=fila, durable=True)
+canal.queue_declare(queue=FILA_HEARTBEATS, arguments={"x-message-ttl": 5000})
 
 canal.basic_qos(prefetch_count=1)
-canal.basic_consume(queue=FILA_ENTRADA, on_message_callback=ao_receber)
-print(f"Worker {WORKER_ID} aguardando leituras...")
+canal.basic_consume(queue=MINHA_FILA, on_message_callback=ao_receber)
+enviar_heartbeat()
+print(f"Worker {WORKER_ID} aguardando leituras na fila {MINHA_FILA}...")
 canal.start_consuming()

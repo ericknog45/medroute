@@ -42,6 +42,15 @@ services:
       rabbitmq:
         condition: service_healthy
 
+  alertas:
+    build: ../alerts
+    restart: on-failure
+    environment:
+      RABBITMQ_HOST: rabbitmq
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+        
   worker:
     build: ../processing
     restart: on-failure

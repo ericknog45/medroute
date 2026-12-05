@@ -46,6 +46,15 @@ services:
       restart_policy:
         condition: any
 
+  alertas:
+    image: infra-alertas:latest
+    environment:
+      RABBITMQ_HOST: rabbitmq
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: any
+
   worker:
     image: infra-worker:latest
     hostname: "worker-{{.Task.Slot}}"

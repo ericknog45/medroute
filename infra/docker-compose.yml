@@ -28,6 +28,7 @@ services:
     build: ../simulator
     environment:
       RABBITMQ_HOST: rabbitmq
+      INTERVALO: "5"
     depends_on:
       rabbitmq:
         condition: service_healthy

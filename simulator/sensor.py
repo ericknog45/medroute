@@ -6,6 +6,7 @@ HOST = os.getenv("RABBITMQ_HOST", "localhost")
 USER = os.getenv("RABBITMQ_USER", "medroute")
 SENHA = os.getenv("RABBITMQ_PASS", "medroute123")
 N_VEICULOS = int(os.getenv("N_VEICULOS", "5"))
+INTERVALO = float(os.getenv("INTERVALO", "5"))
 FILA = "entrada"
 
 def conectar():
@@ -31,8 +32,8 @@ veiculos = [
 
 while True:
     for v in veiculos:
-        v["temp"] += (5.0 - v["temp"]) * 0.05 + random.uniform(-0.3, 0.3)
-        if random.random() < 0.01:
+        v["temp"] += (5.0 - v["temp"]) * 0.2 + random.uniform(-0.3, 0.3)
+        if random.random() < 0.03:
             v["temp"] += 4
 
         v["lat"] += random.uniform(-0.001, 0.001)
@@ -53,4 +54,4 @@ while True:
             properties=pika.BasicProperties(delivery_mode=2),
         )
         print("enviado:", leitura["veiculo"], leitura["temperatura"], "°C")
-    time.sleep(1)
+    time.sleep(INTERVALO)

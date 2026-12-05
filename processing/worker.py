@@ -6,9 +6,39 @@ HOST = os.getenv("RABBITMQ_HOST", "localhost")
 USER = os.getenv("RABBITMQ_USER", "medroute")
 SENHA = os.getenv("RABBITMQ_PASS", "medroute123")
 DB_HOST = os.getenv("POSTGRES_HOST", "localhost")
-DB_URL = f"host={DB_HOST} dbname=medroute user=medroute password=medroute123"
-FILA = "entrada"
+DB_URL = f"host={DB_HOST} dbname=medroute user=medroute password=medroute123 connect_timeout=3"
+
+FILA_ENTRADA = "entrada"
+FILA_FALHAS = "falhas"
+FILA_ALERTAS = "alertas"
+MAX_TENTATIVAS = 5
+ESPERA_BASE_MS = 1000
 WORKER_ID = socket.gethostname()
+
+CRIAR_TABELA = """
+    CREATE TABLE IF NOT EXISTS leituras (
+        id_leitura UUID PRIMARY KEY,
+        veiculo TEXT NOT NULL,
+        lote TEXT NOT NULL,
+        temperatura REAL NOT NULL,
+        lat DOUBLE PRECISION,
+        lon DOUBLE PRECISION,
+        medido_em TIMESTAMPTZ NOT NULL,
+        status TEXT NOT NULL,
+        processado_por TEXT,
+        gravado_em TIMESTAMPTZ DEFAULT now()
+    )
+"""
+
+INSERIR = """
+    INSERT INTO leituras
+    (id_leitura, veiculo, lote, temperatura, lat, lon, medido_em, status, processado_por)
+    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+    ON CONFLICT (id_leitura) DO NOTHING
+"""
+
+banco = None
+
 
 def conectar_rabbitmq():
     credenciais = pika.PlainCredentials(USER, SENHA)
@@ -22,60 +52,90 @@ def conectar_rabbitmq():
             time.sleep(espera)
             espera = min(espera * 2, 30)
 
-def conectar_banco():
-    espera = 1
-    while True:
-        try:
-            banco = psycopg.connect(DB_URL, autocommit=True)
-            banco.execute("""
-                CREATE TABLE IF NOT EXISTS leituras (
-                    id_leitura UUID PRIMARY KEY,
-                    veiculo TEXT NOT NULL,
-                    lote TEXT NOT NULL,
-                    temperatura REAL NOT NULL,
-                    lat DOUBLE PRECISION,
-                    lon DOUBLE PRECISION,
-                    medido_em TIMESTAMPTZ NOT NULL,
-                    status TEXT NOT NULL,
-                    processado_por TEXT,
-                    gravado_em TIMESTAMPTZ DEFAULT now()
-                )
-            """)
-            return banco
-        except psycopg.OperationalError:
-            print(f"Banco indisponível, tentando de novo em {espera}s...")
-            time.sleep(espera)
-            espera = min(espera * 2, 30)
 
-banco = conectar_banco()
-conexao = conectar_rabbitmq()
-canal = conexao.channel()
-canal.queue_declare(queue=FILA, durable=True)
+def obter_banco():
+    global banco
+    if banco is None or banco.closed:
+        banco = psycopg.connect(DB_URL, autocommit=True)
+        banco.execute(CRIAR_TABELA)
+    return banco
+
+
+def publicar(canal, fila, corpo, headers=None):
+    canal.basic_publish(
+        exchange="",
+        routing_key=fila,
+        body=corpo,
+        properties=pika.BasicProperties(delivery_mode=2, headers=headers or {}),
+    )
+
+
+def fila_de_espera(canal, espera_ms):
+    nome = f"espera.{espera_ms}ms"
+    canal.queue_declare(
+        queue=nome,
+        durable=True,
+        arguments={
+            "x-message-ttl": espera_ms,
+            "x-dead-letter-exchange": "",
+            "x-dead-letter-routing-key": FILA_ENTRADA,
+        },
+    )
+    return nome
+
+
+def enviar_para_falhas(canal, corpo, tentativa, motivo):
+    print(f"Enviando para '{FILA_FALHAS}' após {tentativa} tentativa(s): {motivo}")
+    publicar(canal, FILA_FALHAS, corpo, {"tentativa": tentativa, "motivo": motivo, "worker": WORKER_ID})
+
+
+def agendar_nova_tentativa(canal, corpo, tentativa, motivo):
+    if tentativa >= MAX_TENTATIVAS:
+        enviar_para_falhas(canal, corpo, tentativa + 1, motivo)
+        return
+    espera_ms = ESPERA_BASE_MS * 2 ** tentativa
+    print(f"Tentativa {tentativa + 1} falhou ({motivo}). Nova tentativa em {espera_ms // 1000}s")
+    publicar(canal, fila_de_espera(canal, espera_ms), corpo, {"tentativa": tentativa + 1})
+
 
 def ao_receber(canal, metodo, propriedades, corpo):
     global banco
-    leitura = json.loads(corpo)
-    t = leitura["temperatura"]
-    status = "OK" if 2 <= t <= 8 else "RISCO"
+    tentativa = (propriedades.headers or {}).get("tentativa", 0)
+
     try:
-        banco.execute(
-            """INSERT INTO leituras
-               (id_leitura, veiculo, lote, temperatura, lat, lon, medido_em, status, processado_por)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-               ON CONFLICT (id_leitura) DO NOTHING""",
-            (leitura["id_leitura"], leitura["veiculo"], leitura["lote"], t,
-             leitura["lat"], leitura["lon"], leitura["timestamp"], status, WORKER_ID),
+        leitura = json.loads(corpo)
+        t = float(leitura["temperatura"])
+        status = "OK" if 2 <= t <= 8 else "RISCO"
+        dados = (
+            leitura["id_leitura"], leitura["veiculo"], leitura["lote"], t,
+            leitura["lat"], leitura["lon"], leitura["timestamp"], status, WORKER_ID,
         )
-    except (psycopg.OperationalError, psycopg.InterfaceError):
-        print("Falha ao gravar no banco, devolvendo a leitura para a fila")
-        canal.basic_nack(delivery_tag=metodo.delivery_tag, requeue=True)
-        time.sleep(2)
-        banco = conectar_banco()
+    except (ValueError, KeyError, TypeError) as erro:
+        enviar_para_falhas(canal, corpo, tentativa, f"leitura inválida: {erro}")
+        canal.basic_ack(delivery_tag=metodo.delivery_tag)
         return
-    print(f"[{status}] {leitura['veiculo']} {leitura['lote']}: {t} °C")
+
+    try:
+        obter_banco().execute(INSERIR, dados)
+    except (psycopg.OperationalError, psycopg.InterfaceError):
+        banco = None
+        agendar_nova_tentativa(canal, corpo, tentativa, "banco indisponível")
+        canal.basic_ack(delivery_tag=metodo.delivery_tag)
+        return
+
+    if status == "RISCO":
+        publicar(canal, FILA_ALERTAS, corpo)
+    extra = f" (tentativa {tentativa + 1})" if tentativa else ""
+    print(f"[{status}] {leitura['veiculo']} {leitura['lote']}: {t} °C{extra}")
     canal.basic_ack(delivery_tag=metodo.delivery_tag)
 
+
+conexao = conectar_rabbitmq()
+canal = conexao.channel()
+for fila in (FILA_ENTRADA, FILA_FALHAS, FILA_ALERTAS):
+    canal.queue_declare(queue=fila, durable=True)
+
 canal.basic_qos(prefetch_count=1)
-canal.basic_consume(queue=FILA, on_message_callback=ao_receber)
-print("Worker aguardando leituras...")
+canal.basic_consume(queue=FILA_ENTRADA, on_message_callback=ao_receber)
+print(f"Worker {WORKER_ID} aguardando leituras...")
 canal.start_consuming()

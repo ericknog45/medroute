@@ -50,7 +50,7 @@ services:
     depends_on:
       rabbitmq:
         condition: service_healthy
-        
+
   worker:
     build: ../processing
     restart: on-failure

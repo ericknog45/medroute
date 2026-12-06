@@ -38,7 +38,7 @@ Sensores virtuais instalados nos caminhões enviam continuamente a temperatura e
 | Requisito | Como foi atendido |
 |---|---|
 | **1. Middleware de comunicação** | **RabbitMQ**. Escolhido pela persistência das mensagens em filas duráveis: se o banco ou os workers ficarem indisponíveis, as leituras ficam retidas até o processamento ser restabelecido, sem perda de registros térmicos. |
-| **2. VIM** | **Docker Swarm** (`infra/docker-stack.yml`): mantém o número de réplicas, recria containers que falham e permite escalar os workers. |
+| **2. VIM** | **Docker Swarm** (`infra/docker-stack.yml`): mantém o número de réplicas, recria containers que falham e permite escalar os workers. Testado com o sistema distribuído em duas máquinas (ver [Implantação em duas máquinas](#implantação-em-duas-máquinas)). |
 | **3. Algoritmo de tolerância a falhas** | Implementado em `processing/worker.py`: retentativa com intervalo exponencial, fila de falhas, distinção entre falha temporária e permanente, idempotência e reconexão automática. |
 | **4. Algoritmo de balanceamento de carga** | Implementado em `dispatcher/despachante.py`: escolha do worker de menor carga com base em heartbeats, detector de falhas por timeout e redistribuição. |
 
@@ -140,30 +140,54 @@ docker compose down
 
 ---
 
-## Implantação em várias máquinas
+## Implantação em duas máquinas
 
-O código não muda: os serviços se encontram pelo nome (`rabbitmq`, `postgres`) na rede *overlay* do Swarm, em qualquer nó.
+Configuração usada nos testes: uma máquina **Linux** (manager do Swarm, com o núcleo do sistema) e uma máquina **Windows** executando workers adicionais, ambas na mesma rede local. O código não muda: os workers recebem por variável de ambiente o endereço do RabbitMQ e do PostgreSQL.
 
-1. **Publicar as imagens em um registry** (as outras máquinas precisam conseguir baixá-las). Com uma conta no Docker Hub:
-   ```
-   docker login
-   docker tag infra-sensor <usuario>/medroute-sensor:1.0
-   docker tag infra-despachante <usuario>/medroute-despachante:1.0
-   docker tag infra-worker <usuario>/medroute-worker:1.0
-   docker tag infra-alertas <usuario>/medroute-alertas:1.0
-   docker push <usuario>/medroute-sensor:1.0
-   docker push <usuario>/medroute-despachante:1.0
-   docker push <usuario>/medroute-worker:1.0
-   docker push <usuario>/medroute-alertas:1.0
-   ```
-   e trocar os campos `image:` do `docker-stack.yml` por esses nomes.
-2. **Na máquina manager**, obter o comando de entrada:
-   ```
-   docker swarm join-token worker
-   ```
-3. **Em cada outra máquina** (mesma rede), executar o `docker swarm join --token ...` exibido.
-4. **Liberar no firewall** as portas `2377/tcp`, `7946/tcp+udp` e `4789/udp`.
-5. **Implantar** a partir do manager com `docker stack deploy -c docker-stack.yml medroute` e conferir em qual nó está cada container com `docker service ps medroute_worker` (coluna `NODE`).
+### Máquina Linux (manager do Swarm)
+
+```
+git clone https://github.com/ericknog45/medroute.git
+cd medroute/infra
+docker compose build
+hostname -I                                   # anotar o IP da rede local (ex.: 192.168.0.102)
+docker swarm init --advertise-addr <IP_DA_LINUX>
+docker stack deploy -c docker-stack.yml medroute
+```
+
+O RabbitMQ e o PostgreSQL ficam fixos no manager (`placement: node.role == manager`). As portas `5672` e `5432` ficam acessíveis pela rede no IP da Linux. Se houver firewall ativo:
+
+```
+sudo ufw allow 5672/tcp
+sudo ufw allow 5432/tcp
+```
+
+### Máquina Windows (workers adicionais)
+
+```
+git clone https://github.com/ericknog45/medroute.git
+cd medroute/infra
+docker compose build
+docker run -d --name worker-windows-1 --hostname worker-windows-1 --restart on-failure -e RABBITMQ_HOST=<IP_DA_LINUX> -e POSTGRES_HOST=<IP_DA_LINUX> infra-worker
+docker run -d --name worker-windows-2 --hostname worker-windows-2 --restart on-failure -e RABBITMQ_HOST=<IP_DA_LINUX> -e POSTGRES_HOST=<IP_DA_LINUX> infra-worker
+```
+
+Para conferir a conexão antes: `Test-NetConnection <IP_DA_LINUX> -Port 5672` deve retornar `TcpTestSucceeded : True`.
+
+Na Linux, `docker service logs -f medroute_despachante` passa a mostrar os workers das duas máquinas na distribuição.
+
+### Por que o Windows não entra no Swarm
+
+No Windows, o Docker Desktop executa o Docker dentro de uma máquina virtual. O nó até consegue ingressar no Swarm (`docker swarm join`), mas os containers dele não se comunicam com os dos outros nós pela rede *overlay* do Swarm. Por isso, nessa máquina os workers são executados fora do Swarm e se conectam diretamente ao IP da Linux. Com duas máquinas Linux, ambas podem participar do Swarm normalmente:
+
+1. No manager: `docker swarm join-token worker`.
+2. Na outra máquina: executar o `docker swarm join --token ...` exibido e `docker compose build` (ou publicar as imagens em um registry, como o Docker Hub).
+3. Liberar no firewall as portas `2377/tcp`, `7946/tcp+udp` e `4789/udp`.
+4. Conferir a distribuição com `docker service ps medroute_worker` (coluna `NODE`).
+
+### Teste de falha de uma máquina
+
+No Windows: `docker stop worker-windows-1 worker-windows-2`. Em cerca de 6 segundos o despachante registra `FALHA DETECTADA` para os dois, redistribui as leituras que estavam nas filas deles e continua só com os workers da Linux. Com `docker start worker-windows-1 worker-windows-2`, eles são reintegrados automaticamente.
 
 ---
 
@@ -200,6 +224,7 @@ O código não muda: os serviços se encontram pelo nome (`rabbitmq`, `postgres`
 | Worker travado | `docker ps -f name=medroute_worker.2` e `docker pause <id>`; depois `docker unpause <id>` | "FALHA DETECTADA" em ~6 s, leituras redistribuídas e, ao despausar, "voltou a responder". |
 | Container morto | `docker kill <id de um worker>` | O Swarm cria um substituto em poucos segundos (`docker service ps medroute_worker`). |
 | Reinício do despachante | `docker service update --force medroute_despachante` | Leituras aguardam em `entrada`; os workers são registrados de novo em ~2 s. |
+| Falha de uma máquina inteira | No Windows: `docker stop worker-windows-1 worker-windows-2` | "FALHA DETECTADA" em ~7 s para os dois, leituras redistribuídas aos workers da Linux; ao religar, reintegração automática. |
 
 Distribuição das leituras gravadas nos últimos 2 minutos, por worker:
 
